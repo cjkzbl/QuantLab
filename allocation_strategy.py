@@ -225,12 +225,14 @@ def daily_summary(daily, trades):
     current = {asset: float(last[f"weight_{asset.lower()}"]) for asset in ASSETS}
     last_targets = [last[f"target_{asset.lower()}"] for asset in ASSETS]
     changed = not np.allclose(list(targets.values()), last_targets, atol=1e-12, rtol=0.)
+    changes = daily.trade_date[(daily.signal_tqqq - daily.target_tqqq).abs().gt(1e-12)]
     number = lambda value: float(value) if pd.notna(value) else None
     return {
         **performance(daily, cash_weighted=True),
         "strategy_id": STRATEGY_ID,
         "observation_count": len(daily),
         "target_changed": bool(changed),
+        "last_target_change_date": changes.iloc[-1].date().isoformat() if not changes.empty else None,
         "next_action": "按新目标调仓" if changed else "延续目标仓位",
         "target_weights": targets,
         "current_weights": current,

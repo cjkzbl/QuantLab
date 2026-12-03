@@ -28,7 +28,7 @@ class DailyEmailTests(unittest.TestCase):
         self.assertIn("50/50 BIL", message["Subject"])
         self.assertIn("TQQQ 25.00% / BIL 75.00%", message["Subject"])
         self.assertEqual(message.get_content().splitlines(), [
-            "TQQQ 25.00% / BIL 75.00%", "下一交易日开盘 · 按新目标调仓", "信号来自美东 2026-11-25 收盘",
+            "北京时间 2026-11-27 22:30 开盘 · 按目标比例调仓", "TQQQ 25.00% / BIL 75.00%", "信号来自美东 2026-11-25 收盘",
         ])
         self.assertEqual(list(message.iter_attachments()), [])
 
@@ -36,13 +36,15 @@ class DailyEmailTests(unittest.TestCase):
         data = {
             "strategy_id": STRATEGY_ID, "end_date": "2026-11-27", "next_action": "延续目标仓位",
             "target_weights": {"TQQQ": .22395, "BIL": .77605},
+            "last_target_change_date": "2026-11-25",
         }
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder)
             (path / "summary.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             msg = build_message(path, "from@example.com", ["to@example.com"], build_result="success", deploy_result="success")
-        self.assertIn("TQQQ 22.40% / BIL 77.60% · 延续目标仓位", msg["Subject"])
-        self.assertIn("下一交易日开盘 · 延续目标仓位", msg.get_content())
+        self.assertIn("11-30 22:30 北京时间 · 无新调仓 · TQQQ 22.40% / BIL 77.60%", msg["Subject"])
+        self.assertIn("北京时间 2026-11-30 22:30 开盘 · 无新调仓", msg.get_content())
+        self.assertIn("本比例沿用自美东 2026-11-25 收盘", msg.get_content())
 
     def test_failed_build_does_not_reuse_old_report(self):
         with tempfile.TemporaryDirectory() as folder:

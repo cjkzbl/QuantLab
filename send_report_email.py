@@ -11,6 +11,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from email.message import EmailMessage
 from pathlib import Path
 
+from market_calendar import latest_closed_session, next_open_beijing
 
 ASSETS = ("TQQQ", "BIL")
 SUBJECT_PREFIX = "[QuantLab 50/50 BIL]"
@@ -43,8 +44,11 @@ def load_summary(report_dir):
     return None
 
 
-def build_message(report_dir, sender, recipients, *, build_result, deploy_result, workflow_url="", require_summary=False):
+def build_message(report_dir, sender, recipients, *, build_result, deploy_result, workflow_url="", require_summary=False,
+                  require_current_session=False):
     summary = load_summary(Path(report_dir)) if build_result == "success" else None
+    if summary and require_current_session and summary["end_date"] != latest_closed_session().date().isoformat():
+        summary = None
     if require_summary and summary is None:
         raise RuntimeError("缺少有效的 50/50 BIL 策略目标仓位")
     message = EmailMessage()
@@ -52,12 +56,18 @@ def build_message(report_dir, sender, recipients, *, build_result, deploy_result
     message["To"] = ", ".join(recipients)
     if summary:
         signal_date = summary["end_date"]
-        action = summary["next_action"]
+        changed = summary["next_action"] == "按新目标调仓"
+        action = "按目标比例调仓" if changed else "无新调仓"
+        opening = next_open_beijing(signal_date)
         tqqq = (Decimal(str(summary["target_weights"]["TQQQ"])) * 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         bil = Decimal("100.00") - tqqq
         allocation = f"TQQQ {tqqq:.2f}% / BIL {bil:.2f}%"
-        message["Subject"] = f"{SUBJECT_PREFIX} {allocation} · {action}"
-        lines = [allocation, f"下一交易日开盘 · {action}", f"信号来自美东 {signal_date} 收盘"]
+        message["Subject"] = f"{SUBJECT_PREFIX} {opening:%m-%d %H:%M} 北京时间 · {action} · {allocation}"
+        lines = [f"北京时间 {opening:%Y-%m-%d %H:%M} 开盘 · {action}", allocation,
+                 f"信号来自美东 {signal_date} 收盘"]
+        if not changed and summary.get("last_target_change_date"):
+            last_change = summary["last_target_change_date"]
+            lines.append(f"本比例沿用自美东 {last_change} 收盘。若上次还没对齐，可在上述开盘时点按当前比例对齐。")
     else:
         message["Subject"] = f"{SUBJECT_PREFIX} 本次目标仓位不可用"
         lines = ["本次未生成有效的目标仓位。", f"构建 {build_result} · Pages {deploy_result}"]
@@ -83,6 +93,7 @@ def send_email(report_dir, dry_run=False):
         deploy_result=os.getenv("DEPLOY_RESULT", "unknown"),
         workflow_url=os.getenv("WORKFLOW_URL", ""),
         require_summary=dry_run and build_result == "success",
+        require_current_session=not dry_run,
     )
     if dry_run:
         print(f"邮件试生成成功 · {message['Subject']}")

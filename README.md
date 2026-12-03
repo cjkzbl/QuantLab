@@ -26,7 +26,7 @@ python local_app.py --refresh --serve
 
 `.github/workflows/deploy-pages.yml` 在推送到 `main`、手动触发及美东周一至周五 18:30 的计划任务中刷新 QQQ、TQQQ 和 BIL，校验共同交易日，生成并发布 Pages。行情缓存留在运行环境。目标仓位摘要通过 Actions artifact 提供给邮件环节。
 
-计划任务会在构建和部署后发出提醒。手动触发可用 `send_email` 选项控制发送。邮件给出 TQQQ 和 BIL 的下次开盘目标比例、操作及收盘信号日期。构建失败的消息附有运行记录。
+计划任务会在构建和部署后发出提醒。手动触发可用 `send_email` 选项控制发送。邮件写明北京时间的开盘日期与时间、是否调仓、TQQQ 和 BIL 的目标比例。信号使用最近一个已完成的美股交易日，构建失败的消息附有运行记录。
 
 GitHub Actions 所需 Secrets：
 

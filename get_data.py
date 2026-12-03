@@ -267,8 +267,16 @@ def load_strategy_market_data(directory=STRATEGY_DATA_DIR):
 def refresh_strategy_market_data(directory=STRATEGY_DATA_DIR):
     """Fetch and validate the strategy's ETF prices before replacing the private cache."""
     from allocation_strategy import SYMBOLS, validate_prices
+    from market_calendar import latest_closed_session
 
-    normalized = validate_prices({symbol: _get_daily_data(f"{symbol}.US") for symbol in SYMBOLS}, max_age_days=7)
+    cutoff = latest_closed_session()
+    prices = {}
+    for symbol in SYMBOLS:
+        frame = _get_daily_data(f"{symbol}.US")
+        prices[symbol] = frame.loc[pd.to_datetime(frame.trade_date) <= cutoff]
+    normalized = validate_prices(prices)
+    if normalized["QQQ"].index[-1] != cutoff:
+        raise ValueError(f"尚未收到三只 ETF 在美东 {cutoff:%Y-%m-%d} 的完整收盘行情")
     frames = {symbol: frame.reset_index() for symbol, frame in normalized.items()}
     combined = pd.concat([frame.assign(symbol=symbol) for symbol, frame in frames.items()], ignore_index=True)
     directory = Path(directory)

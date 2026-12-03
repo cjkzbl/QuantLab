@@ -1,11 +1,33 @@
+import tempfile
 import unittest
+from unittest.mock import patch
 
 import pandas as pd
 
-from get_data import validate_market_data, validate_treasury_data
+from get_data import refresh_strategy_market_data, validate_market_data, validate_treasury_data
+from market_calendar import latest_closed_session, next_open_beijing
 
 
 class MarketDataValidationTests(unittest.TestCase):
+    def test_intraday_row_never_becomes_a_close_signal(self):
+        days = pd.to_datetime(["2026-12-01", "2026-12-02"])
+        data = pd.DataFrame({"trade_date": days, "open": [100.0, 98.0], "close": [99.0, 98.5]})
+        cutoff = latest_closed_session("2026-12-02T18:20:57Z")
+        self.assertEqual(cutoff, days[0])
+        self.assertEqual(latest_closed_session("2026-12-02T21:00:00Z"), days[1])
+        with tempfile.TemporaryDirectory() as folder:
+            with patch("get_data._get_daily_data", return_value=data), patch("market_calendar.latest_closed_session", return_value=cutoff):
+                frames = refresh_strategy_market_data(folder)
+            self.assertTrue(all(frame.trade_date.tolist() == [days[0]] for frame in frames.values()))
+            with patch("get_data._get_daily_data", return_value=data.iloc[:1]), patch("market_calendar.latest_closed_session", return_value=days[1]):
+                with self.assertRaisesRegex(ValueError, "完整收盘"):
+                    refresh_strategy_market_data(folder)
+
+    def test_holiday_early_close_and_next_open(self):
+        self.assertEqual(latest_closed_session("2026-11-27T17:59:00Z"), pd.Timestamp("2026-11-25"))
+        self.assertEqual(latest_closed_session("2026-11-27T18:00:00Z"), pd.Timestamp("2026-11-27"))
+        self.assertEqual(next_open_beijing("2026-11-25").isoformat(), "2026-11-27T22:30:00+08:00")
+
     def test_treasury_data_must_cover_1999(self):
         frame = pd.DataFrame(
             {
