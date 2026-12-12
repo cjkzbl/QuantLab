@@ -1,4 +1,4 @@
-"""Month-end volatility sizing, monthly funding and a daily QQQ drawdown guard."""
+"""All-in TQQQ/BIL rotation with daily exits, month-end re-entry and monthly deposits."""
 
 from __future__ import annotations
 
@@ -12,19 +12,18 @@ from risk_analysis import xirr
 from strategy import market_regimes, moving_average
 
 
-STRATEGY_ID = "tqqq-bil-monthly-v2"
+STRATEGY_ID = "tqqq-bil-switch-v3"
 PEAK_WINDOW = 252
 EXIT_DRAWDOWN = .15
 RESUME_DRAWDOWN = .12
-MAX_WEIGHT = .90
-ACTIONS = {"monthly": "月初定投并再平衡", "exit": "风险退出", "hold": "无需操作"}
+SWITCH_VOL_WINDOW = 15
+VOL_LIMIT = .75
 BACKTEST_START = "2010-03-11"
 CAPITAL = 10_000.0
 SMA_WINDOW = 200
 BULL_LINE = 1.04
 TREND_SHARE = 0.50
-VOL_WINDOW = 20
-VOL_TARGET = 0.45
+LEGACY_VOL_WINDOW = 20
 LEGACY_VOL_TARGET = 0.30
 SELL_FEE = 0.0000206
 SYMBOLS = ("QQQ", "TQQQ", "BIL")
@@ -68,7 +67,7 @@ def prepare_legacy_allocation(frames):
     qqq = prices["QQQ"]
     sma = moving_average(qqq, SMA_WINDOW)
     regime = market_regimes(qqq.close, sma, BULL_LINE, 1.0)
-    volatility = prices["TQQQ"].close.pct_change().rolling(VOL_WINDOW).std() * np.sqrt(252)
+    volatility = prices["TQQQ"].close.pct_change().rolling(LEGACY_VOL_WINDOW).std() * np.sqrt(252)
     data = pd.concat({symbol.lower(): frame for symbol, frame in prices.items()}, axis=1, join="inner")
     data.columns = [f"{symbol}_{field}" for symbol, field in data.columns]
     data["qqq_sma"] = sma.reindex(data.index)
@@ -91,8 +90,49 @@ def prepare_legacy_allocation(frames):
     return data
 
 
-def monthly_weight(volatility):
-    return np.minimum(MAX_WEIGHT, np.floor(10 * VOL_TARGET / volatility + .5) / 10)
+def switch_conditions(close, peak, volatility, month_end):
+    """Works for one close or a series. Compare prices to avoid rounding drawdown thresholds."""
+    stop = (close <= peak * (1 - EXIT_DRAWDOWN)) | (volatility >= VOL_LIMIT)
+    enter = month_end & (close > peak * (1 - RESUME_DRAWDOWN)) & (volatility < VOL_LIMIT)
+    return stop, enter
+
+
+def _apply_switches(data):
+    stop, enter = switch_conditions(data.qqq_close, data.qqq_peak, data.active_volatility, data.month_end)
+    instructions = pd.Series(np.select([stop, enter], [0., 1.], default=np.nan), index=data.index)
+    data["signal_tqqq"] = instructions.ffill().fillna(0.)
+    data["signal_bil"] = 1 - data.signal_tqqq
+    data["risk_locked"] = data.signal_tqqq.eq(0.)
+
+
+def action_label(event, target, changed):
+    if event == "monthly" and changed:
+        other = "BIL" if target == "TQQQ" else "TQQQ"
+        return f"月初换仓 · {other} → {target}"
+    if event == "monthly":
+        return f"月初定投 · 加买 {target}"
+    if event == "exit":
+        return "风险退出 · TQQQ → BIL"
+    return f"持有 {target} · 无需操作"
+
+
+def order_lines(summary):
+    """Use the same human-readable instructions on Pages and in the daily email."""
+    target = summary["target_asset"]
+    other = "BIL" if target == "TQQQ" else "TQQQ"
+    if summary["event"] == "hold":
+        return [f"已全仓持有 {target} 就无需操作，不要重复下单。",
+                f"仅首次切换或漏单时，若本策略仍有 {other}，卖出全部 {other}，成交后用可用资金买入 {target}。"]
+    if summary["event"] == "exit":
+        return ["卖出全部 TQQQ，成交后用本策略可用资金买入 BIL。",
+                "本次不用入金。月中即使反弹，也等月末再检查。"]
+    if summary["target_changed"]:
+        timing = "新钱未到账也先退出 TQQQ，到账后再补买 BIL。" if target == "BIL" else "新钱未到账，先用卖出后的可用现金换仓。"
+        return [f"卖出全部 {other}，成交后将卖出款与已到账的新钱合并，一次买入 {target}。",
+                f"每月 1 号入金一次。{timing}"]
+    funding = "每月 1 号入金一次，未到账先等资金可用。"
+    return [funding, f"保留已有 {target}，只用新钱买入 {target}。",
+            f"若旧策略仍有 {other}，先清仓，再把可用卖出款并入本次买入。"]
 
 
 def prepare_allocation(frames):
@@ -116,20 +156,10 @@ def prepare_allocation(frames):
     data["month_end"] = month_end
     data["qqq_peak"] = qqq.rolling(PEAK_WINDOW).max().reindex(data.index)
     data["qqq_drawdown"] = data.qqq_close / data.qqq_peak - 1
-    vol = tqqq.pct_change().rolling(VOL_WINDOW).std() * np.sqrt(252)
-    sample = vol.reindex(data.index).where(month_end).ffill()
-    data["active_volatility"] = sample
-    data["volatility_sample_date"] = data.index.to_series().where(month_end).ffill()
-    sized = monthly_weight(sample.where(sample > 0))
-    data["monthly_tqqq"] = sized.fillna(0.)
-    # Compare prices directly so exact 15% and 12% boundaries are unambiguous.
-    stop = data.qqq_close <= data.qqq_peak * (1 - EXIT_DRAWDOWN)
-    resume = month_end & (data.qqq_close > data.qqq_peak * (1 - RESUME_DRAWDOWN))
-    switches = pd.Series(np.select([stop, resume], [1., 0.], default=np.nan), index=data.index)
-    locked = switches.ffill().fillna(0.).eq(1.)
-    data["risk_locked"] = locked | data.qqq_peak.isna()
-    data["signal_tqqq"] = data.monthly_tqqq.mask(data.risk_locked, 0.)
-    data["signal_bil"] = 1 - data.signal_tqqq
+    vol = tqqq.pct_change().rolling(SWITCH_VOL_WINDOW).std() * np.sqrt(252)
+    data["active_volatility"] = vol.reindex(data.index)
+    data["volatility_sample_date"] = data.index
+    _apply_switches(data)
     return data
 
 
@@ -165,7 +195,6 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
     opens = data[[f"{name}_open" for name in columns]].to_numpy()
     closes = data[[f"{name}_close" for name in columns]].to_numpy()
     qqq_open, qqq_close = data.qqq_open.to_numpy(), data.qqq_close.to_numpy()
-    close_targets = data[[f"signal_{name}" for name in columns]].to_numpy()
     slip = np.array([SLIPPAGE[asset] for asset in ASSETS])
     sale_cost = slip + SELL_FEE * (1 - slip)
     liquidation = 1 - sale_cost
@@ -177,6 +206,12 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
     if monthly_rule and prior >= 0 and prepared.month_end.iloc[prior]:
         target = prepared.iloc[prior][["signal_tqqq", "signal_bil"]].to_numpy(dtype=float)
         initial_signal = prepared.index[prior]
+    elif monthly_rule and prior >= 0 and prepared.signal_tqqq.iloc[prior] == 1:
+        # A fresh mid-month account starts in BIL, even if the continuing
+        # strategy was in TQQQ. It needs a valid monthly entry of its own.
+        data = data.copy()
+        _apply_switches(data)
+    close_targets = data[[f"signal_{name}" for name in columns]].to_numpy()
     shares, basis = np.zeros(len(ASSETS)), np.zeros(len(ASSETS))
     qqq_shares = 0.
     previous_value = previous_qqq = CAPITAL
@@ -188,9 +223,6 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
         old_open_value = shares * opens[i]
         open_before_funding = float(old_open_value @ liquidation)
         next_target = close_targets[i - 1] if i else target
-        if monthly_rule and not new_month and next_target[0] > target[0]:
-            # A mid-month start waits in BIL until the first monthly order.
-            next_target = target
         changed = i > 0 and not np.array_equal(next_target, target)
         target = next_target
         if monthly_rule:
@@ -289,6 +321,7 @@ def daily_summary(daily, trades):
     last_targets = [last[f"target_{asset.lower()}"] for asset in ASSETS]
     changed = not np.allclose(list(targets.values()), last_targets, atol=1e-12, rtol=0.)
     event = "monthly" if last.month_end else "exit" if changed and targets["TQQQ"] == 0 else "hold"
+    target_asset = "TQQQ" if targets["TQQQ"] == 1 else "BIL"
     changes = daily.trade_date[(daily.signal_tqqq - daily.target_tqqq).abs().gt(1e-12)]
     number = lambda value: float(value) if pd.notna(value) else None
     return {
@@ -298,7 +331,8 @@ def daily_summary(daily, trades):
         "target_changed": bool(changed),
         "last_target_change_date": changes.iloc[-1].date().isoformat() if not changes.empty else None,
         "event": event,
-        "next_action": ACTIONS[event],
+        "next_action": action_label(event, target_asset, changed),
+        "target_asset": target_asset,
         "next_open_beijing": next_open_beijing(last.trade_date).isoformat(),
         "target_weights": targets,
         "current_weights": current,

@@ -1,37 +1,31 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const plan = require("./orders.js");
-const base = {event:"monthly", percent:60, tShares:"0", bShares:"0", tPrice:"50", bPrice:"100",
-              cash:"1000", reserve:"0", tDigits:"3", bDigits:"3"};
-function run(data) {return plan({...base,...data});}
-function legs(data) {return run(data).orders.map(o => [o.asset,o.side,o.shares]);}
+const base = {event:"monthly", asset:"TQQQ", cash:"1000", price:"50", reserve:"0", digits:"3"};
+function run(data) { return plan({...base,...data}); }
+function legs(data) { return run(data).orders.map(o => [o.asset,o.side,o.shares]); }
 
-test("order quantities use portfolio targets, not the deposit alone, and sales come first", () => {
-  assert.deepEqual(legs({tShares:"140",bShares:"20"}), [["TQQQ","sell","20"],["BIL","buy","20"]]);
-  assert.deepEqual(legs({tShares:"40",bShares:"70"}), [["BIL","sell","30"],["TQQQ","buy","80"]]);
-  assert.deepEqual(legs({}), [["TQQQ","buy","12"],["BIL","buy","4"]]);
+test("one buy using actual cash once, no estimated proceeds", () => {
+  assert.deepEqual(legs({}), [["TQQQ","buy","20"]]);
+  assert.deepEqual(legs({event:"exit",asset:"BIL",cash:"460",reserve:"2",price:"91.51"}), [["BIL","buy","5.004"]]);
+  assert.deepEqual(legs({event:"exit",asset:"BIL",cash:"0"}), []);
 });
-test("fractions round down separately, use cash once and honor reserve", () => {
-  const data={tPrice:"45.92", bPrice:"91.51", tDigits:"4", bDigits:"0",reserve:"2"};
-  const result=run(data);
-  assert.deepEqual(legs(data),[["TQQQ","buy","13.04"],["BIL","buy","4"]]);
-  assert.ok(result.remaining >= 2);
-  assert.deepEqual(legs({cash:"10.15",tPrice:"3",bPrice:"2",tDigits:"2"}),[["TQQQ","buy","2.03"],["BIL","buy","2.03"]]);
+test("round down to broker step after reserving costs", () => {
+  const data = {cash:"1000",price:"45.92",reserve:"2"};
+  assert.deepEqual(legs(data), [["TQQQ","buy","21.733"]]);
+  assert.ok(run(data).remaining >= 2);
+  assert.deepEqual(legs({...data, digits:"0"}), [["TQQQ","buy","21"]]);
+  assert.deepEqual(legs({cash:"10.15",price:"5",digits:"2"}), [["TQQQ","buy","2.03"]]);
+  assert.deepEqual(legs({cash:"0.99"}), []);
+  assert.deepEqual(legs({cash:"43",digits:"0"}), []);
 });
-test("exit sells exactly what is held, including nonstandard fractional residue", () => {
-  assert.deepEqual(legs({event:"exit",percent:0,tShares:"2.12345",cash:"0",tDigits:"0"}),
-    [["TQQQ","sell","2.12345"],["BIL","buy","1.061"]]);
-  assert.deepEqual(legs({event:"hold",percent:0,tShares:"2",cash:"0"}),[["TQQQ","sell","2"],["BIL","buy","1"]]);
-  assert.deepEqual(legs({event:"hold",percent:0,bShares:"20",cash:"0"}),[]);
-  assert.deepEqual(legs({event:"hold",tShares:"10",bShares:"2"}),[]);
+test("hold cannot suggest a new order without explicit catch-up", () => {
+  for (const asset of ["TQQQ","BIL"]) {
+    assert.deepEqual(legs({event:"hold",asset}), []);
+    assert.deepEqual(legs({event:"hold",asset,catchUp:true}), [[asset,"buy","20"]]);
+  }
 });
-test("a rounded sale or skipped tiny trade cannot finance excess purchases", () => {
-  assert.deepEqual(legs({tShares:"2.5",cash:"0",tDigits:"0",percent:70}),[]);
-  assert.deepEqual(legs({cash:"1.50"}),[]);
-  assert.ok(run({cash:"1.50"}).notes.length > 0);
-  assert.deepEqual(legs({cash:"100",reserve:"2",percent:0,bPrice:"100",bDigits:"4"}),[["BIL","buy","0.98"]]);
-});
-test("reject zero prices, invalid holdings, inconsistent exits and bad steps", () => {
-  for (const field of [{tPrice:"0"},{bPrice:""},{tShares:"-1"},{bShares:null},{cash:"NaN"},{reserve:"-1"},
-    {tDigits:"7"},{bDigits:"-1"},{percent:100},{event:"exit"},{event:"x"}]) assert.throws(()=>run(field));
+test("invalid plans, prices and balances are rejected", () => {
+  for (const data of [{asset:"QQQ"},{price:"0"},{price:""},{cash:"NaN"},{reserve:"-1"},{reserve:"1100"},
+    {digits:"7"},{digits:"-1"},{event:"exit"},{event:"x"},{percent:90}]) assert.throws(()=>run(data));
 });

@@ -13,11 +13,12 @@ from pathlib import Path
 import pandas as pd
 
 from allocation_strategy import (
-    ACTIONS, ASSETS, EXIT_DRAWDOWN, MAX_WEIGHT, RESUME_DRAWDOWN, STRATEGY_ID, monthly_weight,
+    ASSETS, EXIT_DRAWDOWN, RESUME_DRAWDOWN, STRATEGY_ID, SWITCH_VOL_WINDOW, VOL_LIMIT,
+    action_label, order_lines, switch_conditions,
 )
 from market_calendar import latest_closed_session, next_open_beijing, session_calendar
 
-SUBJECT_PREFIX = "[QuantLab 月投]"
+SUBJECT_PREFIX = "[QuantLab 全仓]"
 DASHBOARD = "https://cjkzbl.github.io/QuantLab/"
 
 
@@ -38,62 +39,44 @@ def load_summary(report_dir):
     try:
         data = json.loads((report_dir / "summary.json").read_text(encoding="utf-8"))
         event = data["event"]
-        if data["strategy_id"] != STRATEGY_ID or data["next_action"] != ACTIONS[event]:
+        if data["strategy_id"] != STRATEGY_ID:
             return None
         day = date.fromisoformat(data["end_date"])
         opening = next_open_beijing(day.isoformat())
         if day.isoformat() != data["end_date"] or data["next_open_beijing"] != opening.isoformat():
             return None
-        if (event == "monthly") != (opening.month != day.month):
+        if not session_calendar().is_session(day) or data["volatility_sample_date"] != data["end_date"]:
             return None
-        weights = data["target_weights"]
-        if not isinstance(weights, dict) or set(weights) != set(ASSETS):
+        for name in ("target_weights", "current_weights"):
+            weights = data[name]
+            if not isinstance(weights, dict) or set(weights) != set(ASSETS):
+                return None
+            if any(type(w) not in (float, int) or w not in (0, 1) for w in weights.values()):
+                return None
+            if sum(weights.values()) != 1:
+                return None
+        close, peak = data["qqq_close"], data["qqq_peak"]
+        vol, drawdown = data["active_volatility"], data["qqq_drawdown"]
+        if any(type(v) not in (float, int) or not math.isfinite(v) for v in (close, peak, vol, drawdown)):
             return None
-        if any(type(w) not in (float, int) or not 0 <= w <= 1 for w in weights.values()):
+        if not 0 < close <= peak or vol < 0 or not math.isclose(drawdown, close / peak - 1, abs_tol=1e-12, rel_tol=0):
             return None
-        if not math.isclose(sum(weights.values()), 1., abs_tol=1e-9, rel_tol=0):
+        month_end = opening.month != day.month
+        stop, enter = switch_conditions(close, peak, vol, month_end)
+        previous = data["current_weights"]["TQQQ"]
+        target = 0 if stop else 1 if enter else previous
+        asset = "TQQQ" if target else "BIL"
+        changed = target != previous
+        expected = "monthly" if month_end else "exit" if changed else "hold"
+        if data["target_weights"]["TQQQ"] != target or data["target_asset"] != asset:
             return None
-        w = weights["TQQQ"]
-        if w > MAX_WEIGHT or round(w, 1) != w or type(data["risk_locked"]) is not bool:
+        if data["target_changed"] is not changed or data["risk_locked"] is not (target == 0):
             return None
-        if data["risk_locked"] and w != 0:
-            return None
-        if event == "exit" and (not data["risk_locked"] or not data["target_changed"]):
-            return None
-        if event == "hold" and data["target_changed"]:
-            return None
-        if not -1 < data["qqq_drawdown"] <= 0 or not 0 < data["active_volatility"] < math.inf:
-            return None
-        if data["qqq_drawdown"] < -EXIT_DRAWDOWN - 1e-10 and not data["risk_locked"]:
-            return None
-        if not data["risk_locked"] and w != monthly_weight(data["active_volatility"]):
+        if event != expected or data["next_action"] != action_label(expected, asset, changed):
             return None
         return data
     except (OSError, KeyError, TypeError, ValueError, OverflowError):
         return None
-
-
-def order_lines(summary):
-    """No private balances in the report. Explicitly separate new cash from existing assets."""
-    event = summary["event"]
-    w = round(100 * summary["target_weights"]["TQQQ"])
-    if event == "hold":
-        if w == 0:
-            return ["已全部转入 BIL 就无需操作，不要重复下单。",
-                    "旧策略或漏单仍有 TQQQ 时，仅在本策略账户内卖出全部 TQQQ，成交后用可用余额买入 BIL。"]
-        return ["今天不入金、不调仓，允许持仓比例随价格浮动。首次跟踪可等下一次月初定投。"]
-    if event == "exit":
-        return ["1. 卖出全部 TQQQ，只处理本策略的持仓。",
-                "2. 成交后用可用资金买入 BIL。已完成就不要重复下单。",
-                "本次不追加资金。月中不买回 TQQQ，等月末复核。"]
-    lines = ["1. 每月 1 号按计划入金一次。已入金不要重复，未到账先等资金可用。"]
-    if w == 0:
-        lines += ["2. 若本策略仍有 TQQQ，先全部卖出。",
-                  "3. 保留原有 BIL，用新增资金和卖出后的可用余额买入 BIL。"]
-    else:
-        lines += [f"2. 全仓调整为 TQQQ {w}%、BIL {100-w}%。输入本策略实际持有股数和可用现金（已含入金）。",
-                  "3. 按券商报价复算股数。成交后核对可用现金。"]
-    return lines + ["碎股资格和小数位以券商为准，请预留费用。"]
 
 
 def build_message(report_dir, sender, recipients, *, build_result, deploy_result, workflow_url="", require_summary=False,
@@ -104,7 +87,7 @@ def build_message(report_dir, sender, recipients, *, build_result, deploy_result
         if summary["end_date"] != latest_closed_session().date().isoformat() or pd.Timestamp.now(tz="UTC") >= opening:
             summary = None
     if require_summary and summary is None:
-        raise RuntimeError("缺少有效的月投目标仓位")
+        raise RuntimeError("缺少有效的全仓信号")
     message = EmailMessage()
     message["From"] = sender
     message["To"] = ", ".join(recipients)
@@ -112,22 +95,19 @@ def build_message(report_dir, sender, recipients, *, build_result, deploy_result
         signal_date = summary["end_date"]
         opening = pd.Timestamp(summary["next_open_beijing"])
         action = summary["next_action"]
-        if summary["event"] == "hold" and summary["risk_locked"]:
-            action = "已防守无需操作，仍有 TQQQ 请核对"
-        w = round(summary["target_weights"]["TQQQ"] * 100)
-        allocation = f"TQQQ {w}% / BIL {100-w}%"
-        message["Subject"] = f"{SUBJECT_PREFIX} {opening:%m-%d %H:%M} 北京时间 · {action} · {allocation}"
-        lines = [f"北京时间 {opening:%Y-%m-%d %H:%M} 开盘 · {action}", f"全仓目标  {allocation}", "",
-                 *order_lines(summary), ""]
+        message["Subject"] = f"{SUBJECT_PREFIX} {action} · {opening:%m-%d %H:%M} 北京时间"
+        lines = [f"北京时间 {opening:%Y-%m-%d %H:%M} 开盘 · {action}", "", *order_lines(summary), ""]
         if deploy_result == "success":
-            lines.append(f"查看买卖股数  {DASHBOARD}#orders-{signal_date}")
-        lines.append("计算器预填的是未复权收盘价。下单前请核对或补填券商报价，先卖后买。")
-        lines.append(f"美东 {signal_date} 收盘，QQQ 距近 252 日最高收盘 {summary['qqq_drawdown']:.2%}。")
-        if summary["risk_locked"]:
-            lines.append(f"防守中。仅在月末跌幅收窄至不足 {RESUME_DRAWDOWN:.0%} 时解除，次月首个交易日再配置。")
-        else:
-            lines.append(f"月末采样的 TQQQ 年化波动率为 {summary['active_volatility']:.1%}。QQQ 回撤达到 15% 时触发退出。")
-        lines.append("未连接券商。仅核对本次开盘，已执行请勿重复。")
+            lines.append(f"计算买入股数  {DASHBOARD}#orders-{signal_date}")
+        lines.extend([
+            "按券商实际可用现金和最新报价算股数，预留费用。只处理本策略资金，已执行请勿重复。",
+            "",
+            f"美东 {signal_date} 收盘 · QQQ 较 252 日高点回落 {-summary['qqq_drawdown']:.2%}，"
+            f"TQQQ 近 {SWITCH_VOL_WINDOW} 日年化波动率 {summary['active_volatility']:.2%}。",
+            f"每日收盘检查，跌幅 ≥ {EXIT_DRAWDOWN:.0%} 或波动率 ≥ {VOL_LIMIT:.0%} 时转 BIL。",
+            f"仅月末收盘，跌幅 < {RESUME_DRAWDOWN:.0%} 且波动率 < {VOL_LIMIT:.0%} 时可转回 TQQQ。",
+            "仅供核对本次开盘。未连接券商，不自动下单。"
+        ])
     else:
         message["Subject"] = f"{SUBJECT_PREFIX} 信号不可用 · 暂停按邮件交易"
         lines = ["未取得有效或仍在执行时段的信号。请勿沿用旧邮件。", f"构建 {build_result} · Pages {deploy_result}"]
@@ -182,7 +162,7 @@ def send_email(report_dir, dry_run=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="发送 QuantLab 月投操作提醒")
+    parser = argparse.ArgumentParser(description="发送 QuantLab 全仓操作提醒")
     parser.add_argument("--report-dir", type=Path, default=Path("reports"))
     parser.add_argument("--dry-run", action="store_true", help="只生成邮件，不连接 SMTP")
     args = parser.parse_args()
