@@ -1,4 +1,4 @@
-"""Generate and optionally serve the QuantLab 50/50 static dashboard."""
+"""Generate and optionally serve the QuantLab monthly static dashboard."""
 
 import argparse
 import html
@@ -13,17 +13,18 @@ from plotly.offline import get_plotlyjs
 
 from allocation_strategy import (
     ASSETS, BACKTEST_START, CAPITAL, SYMBOLS, backtest_allocation,
-    daily_summary, performance, prepare_allocation,
+    daily_summary, performance, prepare_allocation, prepare_legacy_allocation,
 )
 from get_data import STRATEGY_DATA_DIR, load_strategy_market_data, refresh_strategy_market_data
 from interactive_chart import build_interactive_market_chart
+from market_calendar import session_calendar
 
 
 PUBLIC_DIR = Path("public")
 REPORT_DIR = Path("reports")
 SOURCE_CSS = Path(__file__).with_name("dashboard.css")
 SOURCE_COMPARISON_JS = Path(__file__).with_name("daily_comparison.js")
-ACTION_LABELS = {"initial": "初始投入", "signal": "目标变动", "funding": "月度投入", "signal_and_funding": "目标变动与月度投入"}
+ACTION_LABELS = {"initial": "初始投入", "monthly": "月初定投与再平衡", "exit": "风险退出"}
 
 
 def fmt(value, kind):
@@ -45,7 +46,7 @@ def fmt(value, kind):
 def page(title, body, *, root=""):
     return f'''<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="QuantLab QQQ / TQQQ 50/50 趋势与波动策略历史模拟，防守资金配置 BIL">
+<meta name="description" content="QuantLab TQQQ / BIL 月投与风险退出历史模拟，防守资金配置 BIL">
 <title>{html.escape(title)} · QuantLab</title><link rel="stylesheet" href="{root}assets/dashboard.css">
 </head><body><header class="topbar"><div class="shell">
   <a class="wordmark" href="{root}index.html">QuantLab</a>
@@ -84,7 +85,7 @@ POSITION_COLUMNS += [("contribution", "当日投入", "money"), ("total_contribu
 CHANGE_COLUMNS = [
     ("trade_date", "日期", "date"), ("daily_return", "策略日收益", "signed"),
     ("daily_profit", "净盈亏", "money"), ("drawdown", "净值回撤", "percent"),
-    ("qqq_sma", "QQQ SMA200", "money"), ("active_volatility", "月度波动率", "percent"),
+    ("qqq_drawdown", "QQQ 距 252 日高点", "percent"), ("active_volatility", "月度波动率", "percent"),
     *[(f"{asset.lower()}_daily_change", f"{asset} 日涨跌", "signed") for asset in SYMBOLS],
     ("transaction_cost", "交易成本", "money"), ("qqq_benchmark_daily_return", "QQQ 基准日收益", "signed"),
 ]
@@ -131,16 +132,14 @@ def risk_reports(prepared, live_start_date):
                 "median_cagr": float(cohort.annualized_return.median()),
                 "worst_cagr": float(cohort.annualized_return.min()),
                 "worst_drawdown": float(cohort.max_drawdown.min()),
-                "joint_target_count": int((cohort.annualized_return.ge(.25) & cohort.max_drawdown.ge(-.50)).sum()),
+                "joint_target_count": int((cohort.annualized_return.ge(.25) & cohort.max_drawdown.ge(-.40)).sum()),
             })
         roll[mode] = pd.DataFrame(records, columns=["horizon_years", *yearly[0]])
     return current, pd.DataFrame(phase), pd.DataFrame(yearly), roll, summaries
 
 
-def daily_comparison_rows(prepared, daily):
-    cleared = prepared.assign(signal_tqqq=prepared.signal_tqqq.where(prepared.trend_state.eq("bull"), 0.0))
-    cleared["signal_bil"] = 1.0 - cleared.signal_tqqq
-    alternative, _ = backtest_allocation(cleared, daily.trade_date.iloc[0], daily.trade_date.iloc[-1], ledger=False)
+def daily_comparison_rows(legacy, daily):
+    alternative, _ = backtest_allocation(legacy, daily.trade_date.iloc[0], daily.trade_date.iloc[-1], ledger=False)
     dates = daily.trade_date.dt.strftime("%Y-%m-%d")
     series = [dates]
     for metric in ("nav", "drawdown", "daily_return"):
@@ -173,25 +172,51 @@ def dashboard_html(summary, trade_display, comparison_rows):
             ("最新一日收益", fmt(change, "signed"), change_color, f'剔除投入的盈亏 {fmt(s["latest_daily_profit"], "money")}'),
         )
     )
+    opening = pd.Timestamp(s["next_open_beijing"])
+    cal = session_calendar()
+    expiry = cal.session_close(cal.next_session(date)).isoformat()
+    risk = "防守锁定" if s["risk_locked"] else "正常配置"
+    pct = round(targets["TQQQ"] * 100)
+    if s["event"] == "monthly":
+        plan = "1 号入金一次，到账后按全仓目标先卖后买。即使比例不变，也要计入新钱。"
+    elif s["event"] == "exit":
+        plan = "卖出本策略全部 TQQQ，成交后用可用余额买入 BIL。月中不再买回。"
+    elif pct == 0:
+        plan = "已全部持有 BIL 就不动。首次切换或漏单仍有 TQQQ 时，卖出该部分，再买入 BIL。"
+    else:
+        plan = "不因价格浮动而调仓。首次跟踪可等下次月初定投。"
     comparison = json.dumps(comparison_rows, separators=(",", ":"), allow_nan=False)
     body = f'''
-<section class="hero"><div><h1>QQQ / TQQQ 50/50</h1><p class="sub">趋势和波动率各占一半，决定 TQQQ 仓位。其余资金全部配置 BIL。</p></div>
+<section class="hero"><div><h1>TQQQ / BIL 月投</h1><p class="sub">每月 1 号入金，首个美股交易日配置。月中仅在触发风险线时退出。</p></div>
 <div class="timestamp">最新共同收盘<strong>{date}</strong></div></section>
 <section class="grid metrics" aria-label="回测指标">{kpis}</section>
 <section class="grid decision" aria-label="下次开盘目标和信号依据">
- <article class="card"><h2>下次开盘目标</h2><p class="target">{s['next_action']}</p>
- <p class="sub">按 {date} 收盘生成。首次跟踪本策略时可用开盘目标核对实际仓位。</p>
+ <article class="card"><h2>北京时间 {opening:%Y-%m-%d %H:%M} 开盘</h2><p class="target">{s['next_action']}</p>
+ <p class="sub">{plan}</p>
  <div class="allocation" aria-hidden="true">{bar}</div>
- <div class="table-wrap"><table><thead><tr><th>ETF</th><th>收盘持仓</th><th>开盘目标</th><th>日涨跌</th></tr></thead><tbody>{weights}</tbody></table></div></article>
+ <div class="table-wrap"><table><thead><tr><th>ETF</th><th>模拟收盘</th><th>策略目标</th><th>日涨跌</th></tr></thead><tbody>{weights}</tbody></table></div></article>
  <article class="card"><h2>信号依据</h2><div class="signal-grid">
- <div><span class="label">趋势仓</span><strong>{s['trend_label']}</strong></div>
- <div><span class="label">QQQ 后复权收盘 / 日涨跌</span><strong>{fmt(s['qqq_close'],'money')} / {fmt(s['latest_changes']['QQQ'],'signed')}</strong></div>
- <div><span class="label">趋势开启线</span><strong>{fmt(s['qqq_entry_line'],'money')} · SMA200 × 1.04</strong></div>
- <div><span class="label">趋势退出线</span><strong>{fmt(s['qqq_sma'],'money')} · SMA200</strong></div>
- <div><span class="label">TQQQ 月度波动率</span><strong>{fmt(s['active_volatility'],'percent')}</strong></div>
- <div><span class="label">波动仓内 TQQQ 比例</span><strong>{fmt(s['volatility_tqqq_ratio'],'percent')}</strong></div>
- </div><p class="note">波动率取自 {s['volatility_sample_date']} 收盘。价格和均线采用后复权口径，收盘持仓权重随价格浮动。</p></article>
+ <div><span class="label">风险状态</span><strong>{risk}</strong></div>
+ <div><span class="label">QQQ 距 252 日收盘高点</span><strong>{fmt(s['qqq_drawdown'],'percent')}</strong></div>
+ <div><span class="label">退出条件 · 每日收盘</span><strong>跌幅 ≥ 15%</strong></div>
+ <div><span class="label">解除条件 · 仅月末</span><strong>跌幅 &lt; 10%</strong></div>
+ <div><span class="label">TQQQ 近 20 日年化波动率</span><strong>{fmt(s['active_volatility'],'percent')}</strong></div>
+ <div><span class="label">月末采样日</span><strong>{s['volatility_sample_date']}</strong></div>
+ </div><p class="note">信号采用后复权收盘价。收盘持仓是模拟值，实际下单以券商市值为准。</p></article>
 </section>
+<section class="section card orders" id="orders-{date}" data-orders data-event="{s['event']}" data-percent="{pct}" data-expiry="{expiry}">
+ <div class="section-head"><h2>计算本次买卖金额</h2><span class="sub">信号日 {date} · 全仓目标 TQQQ {pct}% / BIL {100-pct}%</span></div>
+ <p class="sub">{plan} 只填本策略的美元金额，空仓填 0。输入只在本页计算，不上传、不下单。</p>
+ <div class="order-fields">
+ <label>TQQQ 当前市值<input type="number" min="0" max="99999999999" step="0.01" required placeholder="0.00" inputmode="decimal"></label>
+ <label>BIL 当前市值<input type="number" min="0" max="99999999999" step="0.01" required placeholder="0.00" inputmode="decimal"></label>
+ <label>可用现金（已含到账入金）<input type="number" min="0" max="99999999999" step="0.01" required placeholder="0.00" inputmode="decimal"></label>
+ <button type="button" class="button" disabled>计算买卖金额</button>
+ </div>
+ <output role="status" aria-live="polite"></output>
+ <p class="note">入金只计一次，未到账先等待。金额未扣交易费用，卖出成交后再按可用余额买入。仅支持整股时向下取整，余额保留。</p>
+</section>
+<script src="assets/orders.js" defer></script>
 <section class="section" id="performance"><div class="section-head"><div><h2>逐日收益与回撤对比</h2>
 <p class="sub">{s['start_date']} 至 {date} · {len(comparison_rows):,} 个交易日 · 同日同额定投 QQQ</p></div>
 <a class="button" href="interactive_market_chart.html" target="_blank" rel="noopener">账户资产与持仓</a></div>
@@ -202,7 +227,7 @@ def dashboard_html(summary, trade_display, comparison_rows):
   <button class="button" type="button" data-months="12" aria-pressed="false">近 1 年</button>
   <button class="button" type="button" data-months="all" aria-pressed="false">全期</button>
  </div>
- <div class="daily-comparison-plot" data-chart role="region" aria-label="现行策略、防守清零和定投 QQQ 的累计净值与每日回撤"></div>
+ <div class="daily-comparison-plot" data-chart role="region" aria-label="现行策略、旧版 50/50 和定投 QQQ 的累计净值与每日回撤"></div>
  <p class="note" data-chart-status role="status">正在加载逐日曲线…</p>
  <div class="daily-comparison-day">
   <label>交易日 <input type="date" data-day min="{s['start_date']}" max="{date}" value="{date}"></label>
@@ -210,21 +235,21 @@ def dashboard_html(summary, trade_display, comparison_rows):
   <button class="button" type="button" data-step="1" disabled>后一交易日</button>
  </div>
  <div class="daily-comparison-values" data-readout aria-live="polite"></div>
- <p class="note">净值以 1 为起点，日收益剔除入金的直接影响。防守清零版在趋势仓关闭时全部持有 BIL。</p>
+ <p class="note">净值以 1 为起点，开盘入金前后分段计算收益。旧版为趋势仓与波动仓各半的配置。</p>
  <script type="application/json" data-observations>{comparison}</script>
 </div></section>
 <script src="assets/plotly.min.js" defer></script><script src="assets/daily-comparison.js" defer></script>
 <section class="section"><div class="section-head"><h2>执行规则</h2><a class="button" href="start-date-risk.html">查看不同时期</a></div>
 <div class="grid rules">
- <article class="card"><h3>趋势仓 · 50%</h3><p class="sub">QQQ 收盘高于 SMA200 的 104% 时开启，低于 SMA200 时退出。中间延续状态。</p></article>
- <article class="card"><h3>波动仓 · 50%</h3><p class="sub">每月首个共同交易日收盘更新。TQQQ 的目标比例为 30% 除以近 20 日年化波动率，上限 100%。</p></article>
- <article class="card"><h3>防守与成交</h3><p class="sub">合并两个仓的 TQQQ 权重，剩余全部配置 BIL。目标变化或有月度新增资金时，按开盘时已生效的目标模拟再平衡。</p></article>
+ <article class="card"><h3>月末确定仓位</h3><p class="sub">30% 除以 TQQQ 近 20 个交易日年化波动率，四舍五入到 10 个百分点，最高 90%。其余买入 BIL。</p></article>
+ <article class="card"><h3>月初定投</h3><p class="sub">月末收盘后定目标。下月首个交易日开盘，把新资金和旧仓一起调整。遇休市顺延。</p></article>
+ <article class="card"><h3>月中风险退出</h3><p class="sub">QQQ 较近 252 日最高收盘下跌至少 15%，次日开盘转为全仓 BIL。只有月末跌幅不足 10% 时才解除防守。</p></article>
 </div></section>
 <section class="section"><div class="section-head"><h2>最近模拟成交</h2><a class="button" href="reports/trades.html">完整交易记录</a></div>
 <div class="card">{table(trade_display.tail(8).iloc[::-1], TRADE_COLUMNS[:8])}</div>
 <div class="downloads"><a class="button" href="reports/positions.html">每日持仓</a><a class="button" href="reports/changes.html">每日收益</a>
 <a class="button" href="reports/daily_full.csv" download>完整账本 CSV</a><a class="button" href="reports/summary.json">摘要 JSON</a></div></section>'''
-    return page("QQQ / TQQQ 50/50", body)
+    return page("TQQQ / BIL 月投", body)
 
 
 def risk_html(current, phase, yearly, roll, summaries):
@@ -239,7 +264,7 @@ def risk_html(current, phase, yearly, roll, summaries):
 <section class="card"><h2>当前起点</h2><p class="sub">{current['start_date']} 至 {current['end_date']} · 时间加权年化 {fmt(current['annualized_return'],'percent')}
  · 最大回撤 {fmt(current['max_drawdown'],'percent')} · 资金加权年化 {fmt(current['money_weighted_return'],'percent')}</p></section>
 <section class="section"><h2>独立历史时段</h2><div class="card">{table(phase, RISK_COLUMNS)}</div></section>
-<section class="section"><h2>1 / 3 / 5 年滚动样本</h2><p class="note">达到年化 25% 且回撤幅度不超过 50% 时记一次双目标达标。滚动窗口相互重叠。</p>
+<section class="section"><h2>1 / 3 / 5 年滚动样本</h2><p class="note">达到年化 25% 且回撤幅度不超过 40% 时记一次双目标达标。滚动窗口相互重叠。</p>
 <div class="card">{table(summary_frame, summary_columns)}</div>
 <div class="downloads"><a class="button" href="reports/rolling_start_dca.csv" download>定投样本 CSV</a><a class="button" href="reports/rolling_start_lump_sum.csv" download>一次性投入样本 CSV</a></div></section>
 <section class="section"><h2>三年定投最弱起点</h2><div class="card">{table(worst, RISK_COLUMNS)}</div></section>
@@ -249,7 +274,8 @@ def risk_html(current, phase, yearly, roll, summaries):
 
 
 def build_dashboard(data_dir=STRATEGY_DATA_DIR, live_start_date=None, *, public_dir=PUBLIC_DIR, report_dir=REPORT_DIR):
-    prepared = prepare_allocation(load_strategy_market_data(data_dir))
+    frames = load_strategy_market_data(data_dir)
+    prepared = prepare_allocation(frames)
     daily, trades = backtest_allocation(prepared)
     summary = daily_summary(daily, trades)
     current, phase, yearly, roll, risk_summary = risk_reports(prepared, live_start_date)
@@ -258,6 +284,7 @@ def build_dashboard(data_dir=STRATEGY_DATA_DIR, live_start_date=None, *, public_
     public_reports.mkdir(parents=True, exist_ok=True)
     report_dir.mkdir(parents=True, exist_ok=True)
     (public_dir / "assets").mkdir(exist_ok=True)
+    shutil.copyfile(Path(__file__).with_name("orders.js"), public_dir / "assets/orders.js")
     shutil.copyfile(SOURCE_CSS, public_dir / "assets/dashboard.css")
     shutil.copyfile(SOURCE_COMPARISON_JS, public_dir / "assets/daily-comparison.js")
     (public_dir / "assets/plotly.min.js").write_text(get_plotlyjs(), encoding="utf-8")
@@ -288,7 +315,7 @@ def build_dashboard(data_dir=STRATEGY_DATA_DIR, live_start_date=None, *, public_
     build_interactive_market_chart(daily, public_dir / "interactive_market_chart.html")
     (public_dir / "start-date-risk.html").write_text(risk_html(current, phase, yearly, roll, risk_summary), encoding="utf-8")
     index = public_dir / "index.html"
-    index.write_text(dashboard_html(summary, display, daily_comparison_rows(prepared, daily)), encoding="utf-8")
+    index.write_text(dashboard_html(summary, display, daily_comparison_rows(prepare_legacy_allocation(frames), daily)), encoding="utf-8")
     return index, summary
 
 
@@ -303,7 +330,7 @@ def serve(port, directory=PUBLIC_DIR):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="QQQ / TQQQ 50/50 组合模拟看板")
+    parser = argparse.ArgumentParser(description="TQQQ / BIL 月投 组合模拟看板")
     parser.add_argument("--data-dir", type=Path, default=STRATEGY_DATA_DIR)
     parser.add_argument("--refresh", action="store_true", help="先更新 QQQ、TQQQ 和 BIL 的复权行情")
     parser.add_argument("--live-start-date", help="起点风险页的自定义起点（YYYY-MM-DD）")

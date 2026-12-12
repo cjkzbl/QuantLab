@@ -1,82 +1,95 @@
 import json
+import os
 import tempfile
 import unittest
+
+import pandas as pd
 from pathlib import Path
 from unittest.mock import patch
 
-from allocation_strategy import STRATEGY_ID
-from send_report_email import build_message, send_email
+from allocation_strategy import daily_summary
+from send_report_email import build_message, send_email, skip_non_session
+from test_monthly import run_case
 
 
 class DailyEmailTests(unittest.TestCase):
-    def test_dry_run_emails_only_the_target_action_and_signal_date(self):
-        summary = {
-            "strategy_id": STRATEGY_ID, "end_date": "2026-11-25", "next_action": "按新目标调仓",
-            "current_weights": {"TQQQ": .2, "BIL": .8},
-            "target_weights": {"TQQQ": .25, "BIL": .75},
-            "total_contributions": 50000., "final_value": 100000., "annualized_return": .2828, "max_drawdown": -.4149,
-        }
-        with tempfile.TemporaryDirectory() as folder:
-            directory = Path(folder)
-            (directory / "summary.json").write_text(json.dumps(summary, ensure_ascii=False), encoding="utf-8")
-            (directory / "trade_details.csv").write_text("asset\nBIL\n", encoding="utf-8")
-            with patch.dict("os.environ", {"BUILD_RESULT": "success", "DEPLOY_RESULT": "success"}, clear=True):
-                with patch("send_report_email.smtplib.SMTP_SSL") as smtp:
-                    message = send_email(directory, dry_run=True)
-                    smtp.assert_not_called()
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
 
-        self.assertIn("50/50 BIL", message["Subject"])
-        self.assertIn("TQQQ 25.00% / BIL 75.00%", message["Subject"])
-        self.assertEqual(message.get_content().splitlines(), [
-            "北京时间 2026-11-27 22:30 开盘 · 按目标比例调仓", "TQQQ 25.00% / BIL 75.00%", "信号来自美东 2026-11-25 收盘",
-        ])
-        self.assertEqual(list(message.iter_attachments()), [])
+    def write(self, day, **updates):
+        data = daily_summary(*run_case(day))
+        data.update(updates)
+        (self.root / "summary.json").write_text(json.dumps(data), encoding="utf-8")
 
-    def test_unchanged_target_still_includes_both_weights_and_sums_to_100_percent(self):
-        data = {
-            "strategy_id": STRATEGY_ID, "end_date": "2026-11-27", "next_action": "延续目标仓位",
-            "target_weights": {"TQQQ": .22395, "BIL": .77605},
-            "last_target_change_date": "2026-11-25",
-        }
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)
-            (path / "summary.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            msg = build_message(path, "from@example.com", ["to@example.com"], build_result="success", deploy_result="success")
-        self.assertIn("11-30 22:30 北京时间 · 无新调仓 · TQQQ 22.40% / BIL 77.60%", msg["Subject"])
-        self.assertIn("北京时间 2026-11-30 22:30 开盘 · 无新调仓", msg.get_content())
-        self.assertIn("本比例沿用自美东 2026-11-25 收盘", msg.get_content())
+    def preview(self, **kwargs):
+        return build_message(self.root, "from@example.com", ["to@example.com"],
+                             build_result="success", deploy_result="success", **kwargs)
 
-    def test_failed_build_does_not_reuse_old_report(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)
-            data = {"strategy_id": STRATEGY_ID, "end_date": "2026-11-25"}
-            (path / "summary.json").write_text(json.dumps(data), encoding="utf-8")
-            msg = build_message(path, "from@example.com", ["to@example.com"], build_result="failure", deploy_result="skipped")
+    def test_same_target_monthly_order_explains_existing_shares_and_deposit(self):
+        self.write("2026-11-30")
+        with patch.dict(os.environ, {"BUILD_RESULT": "success", "DEPLOY_RESULT": "success"}, clear=True):
+            msg = send_email(self.root, dry_run=True)
+        self.assertIn("月初定投", msg["Subject"])
+        body = msg.get_content()
+        for key in ("2026-12-01 22:30", "TQQQ 60%", "BIL 40%", "已含", "600", "400", "未到账", "先卖", "2026-11-30"):
+            self.assertIn(key, body)
+        self.assertNotIn("模拟资产", body)
+        self.assertIn("#orders-2026-11-30", body)
+
+    def test_first_session_after_new_year_funds_bil_only(self):
+        self.write("2026-12-31")
+        msg = self.preview()
+        self.assertIn("月初定投", msg["Subject"])
+        self.assertIn("2027-01-04 22:30", msg.get_content())
+        self.assertIn("买入 BIL", msg.get_content())
+        self.assertIn("BIL 100%", msg["Subject"])
+
+    def test_exit_orders_sell_and_wait_without_monthly_deposit(self):
+        self.write("2026-12-11")
+        msg = self.preview()
+        self.assertIn("风险退出", msg["Subject"])
+        self.assertIn("卖出全部 TQQQ", msg.get_content())
+        self.assertIn("买入 BIL", msg.get_content())
+        self.assertNotIn("月初定投", msg["Subject"])
+
+    def test_hold_covers_old_positions_without_repeated_orders(self):
+        self.write("2026-12-14")
+        msg = self.preview()
+        self.assertIn("无需操作", msg["Subject"])
+        self.assertIn("仍有 TQQQ", msg.get_content())
+        self.assertIn("不要重复", msg.get_content())
+        self.write("2026-12-03")
+        msg = self.preview()
+        self.assertIn("无需操作", msg["Subject"])
+        self.assertIn("不调仓", msg.get_content())
+
+    def test_failure_never_reuses_an_old_order(self):
+        self.write("2026-11-30")
+        msg = build_message(self.root, "from@example.com", ["to@example.com"],
+                            build_result="failure", deploy_result="skipped")
         self.assertIn("不可用", msg["Subject"])
-        self.assertNotIn("2026-11-25", msg.get_body(preferencelist=("plain",)).get_content())
-        self.assertEqual(list(msg.iter_attachments()), [])
+        self.assertNotIn("60%", msg.get_content())
+        with patch("send_report_email.latest_closed_session", return_value=pd.Timestamp("2026-12-01")):
+            self.assertIn("不可用", self.preview(require_current_session=True)["Subject"])
 
-    def test_gold_version_report_is_rejected(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)
-            data = {"strategy_id": "qqq-tqqq-5050", "end_date": "2026-11-25"}
-            (path / "summary.json").write_text(json.dumps(data), encoding="utf-8")
-            msg = build_message(path, "from@example.com", ["to@example.com"], build_result="success", deploy_result="success")
-        self.assertIn("不可用", msg["Subject"])
-        self.assertEqual(list(msg.iter_attachments()), [])
+    def test_invalid_summary_cannot_issue_orders(self):
+        for updates in ({"strategy_id": "qqq-tqqq-5050-bil"}, {"target_weights": {"TQQQ": .6, "BIL": .5}},
+                        {"event": "hold"}, {"risk_locked": True}, {"next_open_beijing": "2026-12-02"},
+                        {"target_weights": {"TQQQ": 1., "BIL": 0.}}):
+            with self.subTest(updates=updates):
+                self.write("2026-11-30", **updates)
+                self.assertIn("不可用", self.preview()["Subject"])
+                with self.assertRaisesRegex(RuntimeError, "有效"):
+                    self.preview(require_summary=True)
 
-    def test_successful_build_requires_valid_target_in_dry_run(self):
-        data = {
-            "strategy_id": STRATEGY_ID, "end_date": "2026-11-27", "next_action": "延续目标仓位",
-            "target_weights": {"TQQQ": .25, "BIL": .70},
-        }
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)
-            (path / "summary.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-            with patch.dict("os.environ", {"BUILD_RESULT": "success"}, clear=True):
-                with self.assertRaisesRegex(RuntimeError, "目标仓位"):
-                    send_email(path, dry_run=True)
+    def test_scheduled_holiday_does_not_duplicate_friday_orders(self):
+        with patch.dict(os.environ, {"GITHUB_EVENT_NAME": "schedule"}, clear=True):
+            self.assertTrue(skip_non_session("2027-01-01T23:30:00Z"))
+            self.assertFalse(skip_non_session("2026-12-31T23:30:00Z"))
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_bad_signal_never_overrides_the_guard_or_monthly_size(self):
+        for bad in ({"qqq_drawdown": -.19}, {"target_weights": {"TQQQ": .3, "BIL": .7}}):
+            self.write("2026-11-30", **bad)
+            self.assertIn("不可用", self.preview()["Subject"])

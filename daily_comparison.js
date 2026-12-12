@@ -10,7 +10,7 @@
   const steps = [...root.querySelectorAll("[data-step]")];
   const series = [
     { name: "现行策略", color: "#62d9c2", dash: "solid" },
-    { name: "防守清零", color: "#edb580", dash: "dash" },
+    { name: "旧版 50/50", color: "#edb580", dash: "dash" },
     { name: "定投 QQQ", color: "#73aafa", dash: "dot" },
   ];
   const number = new Intl.NumberFormat("zh-CN", {

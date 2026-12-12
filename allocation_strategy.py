@@ -1,4 +1,4 @@
-"""The fixed 50/50 trend and volatility strategy with BIL as the defensive asset."""
+"""Month-end volatility sizing, monthly funding and a daily QQQ drawdown guard."""
 
 from __future__ import annotations
 
@@ -7,11 +7,17 @@ from datetime import date
 import numpy as np
 import pandas as pd
 
+from market_calendar import next_open_beijing, session_calendar
 from risk_analysis import xirr
 from strategy import market_regimes, moving_average
 
 
-STRATEGY_ID = "qqq-tqqq-5050-bil"
+STRATEGY_ID = "tqqq-bil-monthly-v1"
+PEAK_WINDOW = 252
+EXIT_DRAWDOWN = .15
+RESUME_DRAWDOWN = .10
+MAX_WEIGHT = .90
+ACTIONS = {"monthly": "月初定投并再平衡", "exit": "风险退出", "hold": "无需操作"}
 BACKTEST_START = "2010-03-11"
 CAPITAL = 10_000.0
 SMA_WINDOW = 200
@@ -23,11 +29,10 @@ SELL_FEE = 0.0000206
 SYMBOLS = ("QQQ", "TQQQ", "BIL")
 ASSETS = SYMBOLS[1:]
 SLIPPAGE = {"QQQ": 0.0001, "TQQQ": 0.0005, "BIL": 0.0001}
-TREND_LABELS = {"bull": "开启", "bear": "防守", "neutral": "等待确认"}
 
 
 def validate_prices(frames, *, max_age_days=None, today=None):
-    """Normalize the four adjusted-price series and verify their joint sessions."""
+    """Normalize the three adjusted-price series and verify their joint sessions."""
     out = {}
     for symbol in SYMBOLS:
         if symbol not in frames or frames[symbol].empty:
@@ -56,7 +61,8 @@ def validate_prices(frames, *, max_age_days=None, today=None):
     return out
 
 
-def prepare_allocation(frames):
+def prepare_legacy_allocation(frames):
+    """Previous 50/50 rule, retained solely as a chart benchmark."""
     prices = validate_prices(frames)
     qqq = prices["QQQ"]
     sma = moving_average(qqq, SMA_WINDOW)
@@ -84,6 +90,48 @@ def prepare_allocation(frames):
     return data
 
 
+def monthly_weight(volatility):
+    return np.minimum(MAX_WEIGHT, np.floor(10 * VOL_TARGET / volatility + .5) / 10)
+
+
+def prepare_allocation(frames):
+    prices = validate_prices(frames)
+    qqq = prices["QQQ"].close
+    tqqq = prices["TQQQ"].close
+    data = pd.concat({s.lower(): f for s, f in prices.items()}, axis=1, join="inner")
+    data.columns = [f"{symbol}_{field}" for symbol, field in data.columns]
+    for symbol, frame in prices.items():
+        data[f"{symbol.lower()}_daily_change"] = frame.close.pct_change().reindex(data.index)
+
+    calendar = session_calendar()
+    if not qqq.index.equals(calendar.sessions_in_range(qqq.index[0], qqq.index[-1])):
+        raise ValueError("QQQ 行情与美股交易日历不符，暂停生成信号")
+    # The final row can be mid-month. Check the next exchange session, never
+    # assume the last available observation is a completed month.
+    periods = data.index.to_period("M")
+    last = data.index[-1]
+    next_session = calendar.next_session(last)
+    month_end = np.r_[periods[:-1] != periods[1:], periods[-1] != next_session.to_period("M")]
+    data["month_end"] = month_end
+    data["qqq_peak"] = qqq.rolling(PEAK_WINDOW).max().reindex(data.index)
+    data["qqq_drawdown"] = data.qqq_close / data.qqq_peak - 1
+    vol = tqqq.pct_change().rolling(VOL_WINDOW).std() * np.sqrt(252)
+    sample = vol.reindex(data.index).where(month_end).ffill()
+    data["active_volatility"] = sample
+    data["volatility_sample_date"] = data.index.to_series().where(month_end).ffill()
+    sized = monthly_weight(sample.where(sample > 0))
+    data["monthly_tqqq"] = sized.fillna(0.)
+    # Compare prices directly so exact 15% and 10% boundaries are unambiguous.
+    stop = data.qqq_close <= data.qqq_peak * (1 - EXIT_DRAWDOWN)
+    resume = month_end & (data.qqq_close > data.qqq_peak * (1 - RESUME_DRAWDOWN))
+    switches = pd.Series(np.select([stop, resume], [1., 0.], default=np.nan), index=data.index)
+    locked = switches.ffill().fillna(0.).eq(1.)
+    data["risk_locked"] = locked | data.qqq_peak.isna()
+    data["signal_tqqq"] = data.monthly_tqqq.mask(data.risk_locked, 0.)
+    data["signal_bil"] = 1 - data.signal_tqqq
+    return data
+
+
 def _rebalance(held, funding, weights, slip, sale_cost):
     """Solve post-cost holdings at the modeled open while self-funding all trades."""
     gross = float(held.sum() + funding)
@@ -104,7 +152,7 @@ def _rebalance(held, funding, weights, slip, sale_cost):
 
 
 def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAPITAL, ledger=True):
-    """Execute the known prior close allocation at the next open, starting in BIL."""
+    """Execute the known prior close allocation at the next open, using only completed signals."""
     if not np.isfinite(monthly) or monthly < 0:
         raise ValueError("每月投入须为非负有限数值")
     data = prepared.loc[pd.Timestamp(start):pd.Timestamp(end) if end is not None else None]
@@ -122,6 +170,12 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
     liquidation = 1 - sale_cost
     qqq_exit = (1 - SLIPPAGE["QQQ"]) * (1 - SELL_FEE)
     target = np.array([0., 1.])
+    monthly_rule = "month_end" in data
+    prior = prepared.index.get_loc(dates[0]) - 1
+    initial_signal = pd.NaT
+    if monthly_rule and prior >= 0 and prepared.month_end.iloc[prior]:
+        target = prepared.iloc[prior][["signal_tqqq", "signal_bil"]].to_numpy(dtype=float)
+        initial_signal = prepared.index[prior]
     shares, basis = np.zeros(len(ASSETS)), np.zeros(len(ASSETS))
     qqq_shares = 0.
     previous_value = previous_qqq = CAPITAL
@@ -133,12 +187,19 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
         old_open_value = shares * opens[i]
         open_before_funding = float(old_open_value @ liquidation)
         next_target = close_targets[i - 1] if i else target
+        if monthly_rule and not new_month and next_target[0] > target[0]:
+            # A mid-month start waits in BIL until the first monthly order.
+            next_target = target
         changed = i > 0 and not np.array_equal(next_target, target)
         target = next_target
-        cause = "initial" if i == 0 else "signal_and_funding" if changed and deposit else "signal" if changed else "funding" if deposit else "hold"
+        if monthly_rule:
+            cause = "initial" if i == 0 else "monthly" if new_month else "exit" if changed else "hold"
+        else:
+            cause = ("signal_and_funding" if changed and deposit else
+                     "signal" if changed else "funding" if deposit else "hold")
         cost = 0.
-        signal_date = dates[i - 1] if i else pd.NaT
-        if i == 0 or changed or deposit:
+        signal_date = dates[i - 1] if i else initial_signal
+        if i == 0 or changed or deposit or (monthly_rule and new_month):
             holdings, delta, costs = _rebalance(old_open_value, deposit, target, slip, sale_cost)
             cost = float(costs.sum())
             if ledger:
@@ -162,18 +223,19 @@ def backtest_allocation(prepared, start=BACKTEST_START, end=None, *, monthly=CAP
                                    abs(amount), costs[k], -amount - costs[k], realized))
             shares = holdings / opens[i]
 
+        qqq_before_funding = qqq_shares * qqq_open[i] * qqq_exit
         qqq_shares += deposit / (qqq_open[i] * (1 + SLIPPAGE["QQQ"]))
         value = shares * closes[i]
         close_value = float(value @ liquidation)
         qqq_value = float(qqq_shares * qqq_close[i] * qqq_exit)
         funding_base = CAPITAL if i == 0 else previous_value + deposit
-        benchmark_base = CAPITAL if i == 0 else previous_qqq + deposit
-        daily_return = close_value / funding_base - 1
-        benchmark_return = qqq_value / benchmark_base - 1
-        split_return = daily_return if i == 0 else (
-            (open_before_funding / previous_value) * (close_value / (open_before_funding + deposit)) - 1
-        )
-        records.append((deposit, close_value, qqq_value, daily_return, benchmark_return, split_return,
+        # Deposits arrive at the open, after the prior holdings' overnight return.
+        daily_return = close_value / CAPITAL - 1
+        benchmark_return = qqq_value / CAPITAL - 1
+        if i:
+            daily_return = (open_before_funding / previous_value) * (close_value / (open_before_funding + deposit)) - 1
+            benchmark_return = (qqq_before_funding / previous_qqq) * (qqq_value / (qqq_before_funding + deposit)) - 1
+        records.append((deposit, close_value, qqq_value, daily_return, benchmark_return, daily_return,
                         close_value - funding_base, cost))
         if ledger:
             detail.append((signal_date, cause, *target, *(value / value.sum()), *shares, *value, *basis))
@@ -225,6 +287,7 @@ def daily_summary(daily, trades):
     current = {asset: float(last[f"weight_{asset.lower()}"]) for asset in ASSETS}
     last_targets = [last[f"target_{asset.lower()}"] for asset in ASSETS]
     changed = not np.allclose(list(targets.values()), last_targets, atol=1e-12, rtol=0.)
+    event = "monthly" if last.month_end else "exit" if changed and targets["TQQQ"] == 0 else "hold"
     changes = daily.trade_date[(daily.signal_tqqq - daily.target_tqqq).abs().gt(1e-12)]
     number = lambda value: float(value) if pd.notna(value) else None
     return {
@@ -233,17 +296,17 @@ def daily_summary(daily, trades):
         "observation_count": len(daily),
         "target_changed": bool(changed),
         "last_target_change_date": changes.iloc[-1].date().isoformat() if not changes.empty else None,
-        "next_action": "按新目标调仓" if changed else "延续目标仓位",
+        "event": event,
+        "next_action": ACTIONS[event],
+        "next_open_beijing": next_open_beijing(last.trade_date).isoformat(),
         "target_weights": targets,
         "current_weights": current,
-        "trend_state": last.trend_state,
-        "trend_label": TREND_LABELS[last.trend_state],
+        "risk_locked": bool(last.risk_locked),
         "qqq_close": number(last.qqq_close),
-        "qqq_sma": number(last.qqq_sma),
-        "qqq_entry_line": number(last.qqq_sma * BULL_LINE),
-        "volatility_sample_date": last.volatility_sample_date.date().isoformat(),
+        "qqq_peak": number(last.qqq_peak),
+        "qqq_drawdown": number(last.qqq_drawdown),
+        "volatility_sample_date": last.volatility_sample_date.date().isoformat() if pd.notna(last.volatility_sample_date) else None,
         "active_volatility": number(last.active_volatility),
-        "volatility_tqqq_ratio": number(last.volatility_tqqq_ratio),
         "latest_daily_return": float(last.daily_return),
         "latest_daily_profit": float(last.daily_profit),
         "latest_drawdown": float(last.drawdown),

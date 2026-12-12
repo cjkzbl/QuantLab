@@ -1,4 +1,4 @@
-name: Publish 50/50 BIL simulation and daily email
+name: Publish monthly TQQQ/BIL simulation and daily email
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       send_email:
-        description: Send the 50/50 BIL target allocation email
+        description: Send the daily TQQQ/BIL action email
         required: true
         default: true
         type: boolean
@@ -41,7 +41,9 @@ jobs:
         run: python -m pip install -r requirements.txt
 
       - name: Test strategy and report generation
-        run: python -m unittest discover -v
+        run: |
+          python -m unittest discover -v
+          node --test test_orders.cjs
 
       - name: Refresh QQQ, TQQQ and BIL and build dashboard
         env:

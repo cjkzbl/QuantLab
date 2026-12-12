@@ -18,16 +18,16 @@ def build_interactive_market_chart(daily, filename="public/interactive_market_ch
     date = daily.trade_date
     strategy, benchmark = "#62d9c2", "#9cacc1"
     for row, column, name, color, shown in (
-        (1, "nav", "50/50 策略", strategy, True), (1, "qqq_benchmark_nav", "QQQ 定投", benchmark, True),
-        (2, "total_value", "50/50 策略", strategy, False), (2, "qqq_benchmark_value", "QQQ 定投", benchmark, False),
+        (1, "nav", "月投策略", strategy, True), (1, "qqq_benchmark_nav", "QQQ 定投", benchmark, True),
+        (2, "total_value", "月投策略", strategy, False), (2, "qqq_benchmark_value", "QQQ 定投", benchmark, False),
         (2, "total_contributions", "累计投入", "#e7b96f", True),
-        (3, "drawdown", "50/50 策略", strategy, False), (3, "qqq_benchmark_drawdown", "QQQ 定投", benchmark, False),
+        (3, "drawdown", "月投策略", strategy, False), (3, "qqq_benchmark_drawdown", "QQQ 定投", benchmark, False),
     ):
         values = daily[column] / 10_000 if row == 2 else daily[column]
         spec = ",.2f" if row < 3 else ".2%"
         fig.add_trace(go.Scatter(
             x=date, y=values, mode="lines", name=name, showlegend=shown, legendgroup=name,
-            line=dict(color=color, width=2 if name == "50/50 策略" else 1.3,
+            line=dict(color=color, width=2 if name == "月投策略" else 1.3,
                       dash="dash" if column == "total_contributions" else "solid"),
             hovertemplate=f"%{{y:{spec}}}",
         ), row=row, col=1)
@@ -64,6 +64,6 @@ def build_interactive_market_chart(daily, filename="public/interactive_market_ch
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(f'''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>50/50 策略收益与持仓 · BIL 防守</title><style>body{{margin:0;background:#101b2a}}</style>
+<title>月投策略收益与持仓 · BIL 防守</title><style>body{{margin:0;background:#101b2a}}</style>
 <body>{html}</body></html>''', encoding="utf-8")
     return path

@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from allocation_strategy import backtest_allocation, daily_summary, prepare_allocation, validate_prices
+from allocation_strategy import backtest_allocation, prepare_legacy_allocation as prepare_allocation, validate_prices
 
 
 def sample_prices():
@@ -19,7 +19,7 @@ def sample_prices():
     return {asset: pd.DataFrame({"trade_date": dates, "open": close, "close": close}) for asset, close in values.items()}
 
 
-class AllocationTests(unittest.TestCase):
+class LegacyAllocationTests(unittest.TestCase):
     def test_trend_retains_state_and_executes_on_the_following_open(self):
         prepared = prepare_allocation(sample_prices())
         daily, trades = backtest_allocation(prepared, "2025-01-28")
@@ -51,10 +51,6 @@ class AllocationTests(unittest.TestCase):
         daily, trades = backtest_allocation(prepare_allocation(prefix), "2025-01-28")
         pd.testing.assert_frame_equal(daily, full_daily[full_daily.trade_date <= cutoff])
         pd.testing.assert_frame_equal(trades, full_trades[full_trades.trade_date <= cutoff])
-        summary = daily_summary(daily, trades)
-        self.assertTrue(summary["target_changed"])
-        self.assertAlmostEqual(summary["target_weights"]["TQQQ"], daily.iloc[-1].signal_tqqq)
-        self.assertAlmostEqual(sum(summary["target_weights"].values()), 1.)
 
     def test_missing_session_and_invalid_price_stop_publication(self):
         prices = sample_prices()
