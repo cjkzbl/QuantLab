@@ -12,9 +12,9 @@ def prices(end="2027-03-02", *, shock=True):
     qqq = pd.Series(100., index=dates)
     if shock:
         qqq.loc["2026-12-11":"2026-12-14"] = 85.
-        qqq.loc["2026-12-15":"2026-12-31"] = 90.
-        qqq.loc["2027-01-01":] = 91.
-    # Daily returns alternating +/-3% give 48.86% annualized, so round to 60%.
+        qqq.loc["2026-12-15":"2026-12-31"] = 88.
+        qqq.loc["2027-01-01":] = 89.
+    # Daily returns alternating +/-3% give 48.86% annualized, so 45% / 48.86% rounds to 90%.
     tqqq = 100 * np.cumprod(1 + np.where(np.arange(len(dates)) % 2, .03, -.03))
     return {s: pd.DataFrame({"trade_date": dates, "open": c, "close": c})
             for s, c in (("QQQ", qqq.to_numpy()), ("TQQQ", tqqq), ("BIL", np.full(len(dates), 100.)))}
@@ -28,8 +28,8 @@ class MonthlyTests(unittest.TestCase):
     def test_month_end_and_unchanged_target_still_fund(self):
         d, t = run_case("2026-12-02")
         daily = d.set_index("trade_date")
-        self.assertEqual(daily.loc["2026-11-02", "target_tqqq"], .6)
-        self.assertEqual(daily.loc["2026-12-01", "target_tqqq"], .6)
+        self.assertEqual(daily.loc["2026-11-02", "target_tqqq"], .9)
+        self.assertEqual(daily.loc["2026-12-01", "target_tqqq"], .9)
         self.assertEqual(daily.loc["2026-12-01", "contribution"], 10000)
         self.assertEqual(daily.loc["2026-12-02", "action"], "hold")
         self.assertEqual(t.trade_date.nunique(), 2)
@@ -38,12 +38,12 @@ class MonthlyTests(unittest.TestCase):
     def test_risk_exit_next_open_once_and_recovery_requires_month_end(self):
         d, t = run_case("2027-02-04")
         daily = d.set_index("trade_date")
-        self.assertEqual(daily.loc["2026-12-11", "target_tqqq"], .6)
+        self.assertEqual(daily.loc["2026-12-11", "target_tqqq"], .9)
         self.assertEqual(daily.loc["2026-12-14", "target_tqqq"], 0.)
         self.assertEqual(daily.loc["2027-01-04", "target_tqqq"], 0.)
         self.assertEqual(daily.loc["2027-01-04", "contribution"], 10000)
         self.assertEqual(daily.loc["2027-01-29", "target_tqqq"], 0.)
-        self.assertEqual(daily.loc["2027-02-01", "target_tqqq"], .6)
+        self.assertEqual(daily.loc["2027-02-01", "target_tqqq"], .9)
         self.assertEqual(t.trade_date.nunique(), 5)
         self.assertEqual(t.loc[t.trade_date.eq("2026-12-14") & t.asset.eq("TQQQ"), "side"].tolist(), ["sell"])
 
@@ -89,3 +89,8 @@ class MonthlyTests(unittest.TestCase):
         self.assertEqual(d.contribution.sum(), 20000.)
         self.assertEqual(t.trade_date.nunique(), 2)
         self.assertEqual(t.loc[t.trade_date.eq("2026-12-01"), "side"].tolist(), ["sell", "buy"])
+
+    def test_moderate_volatility_is_not_always_capped(self):
+        self.assertEqual(model.monthly_weight(.75), .60)
+        self.assertEqual(model.monthly_weight(.50), .90)
+        self.assertEqual(model.monthly_weight(1.50), .30)

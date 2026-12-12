@@ -1,3 +1,4 @@
+import math
 import os
 import tempfile
 from datetime import date
@@ -12,8 +13,8 @@ STRATEGY_DATA_DIR = Path(".market-data")
 STRATEGY_CACHE = "adjusted_prices.csv"
 
 
-def _get_daily_data(symbol):
-    """获取指定美股标的从上市至今的后复权日线行情。"""
+def _get_daily_data(symbol, *, adjust="backward", count=10000):
+    """默认获取后复权日线，计算器单独请求未复权收盘价。"""
     api_key = os.getenv("QUANTDASH_API_KEY")
     if not api_key:
         api_key_path = Path("api.txt")
@@ -27,10 +28,29 @@ def _get_daily_data(symbol):
     return qd.klines.get(
         symbol,
         period="1d",
-        count=10000,
-        adjust="backward",
+        count=count,
+        adjust=adjust,
         to_dataframe=True,
     )
+
+
+def reference_closes(signal_day):
+    """Optional USD quotes for order estimates. Never use adjusted or stale prices."""
+    from allocation_strategy import ASSETS
+
+    quotes = {}
+    for symbol in ASSETS:
+        try:
+            bars = _get_daily_data(f"{symbol}.US", adjust="none", count=5)
+            exact = bars.loc[pd.to_datetime(bars.trade_date).dt.normalize().eq(pd.Timestamp(signal_day)), "close"]
+            price = float(exact.item())
+            if not math.isfinite(price) or price <= 0:
+                raise ValueError("无效价格")
+            quotes[symbol] = price
+        except Exception:
+            # A quote failure must not suppress the risk email. No API details in logs.
+            print(f"{symbol} 缺少当日未复权收盘价，计算器将提示填写券商报价")
+    return quotes
 
 
 def get_qqq_data():

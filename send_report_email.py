@@ -12,7 +12,9 @@ from pathlib import Path
 
 import pandas as pd
 
-from allocation_strategy import ACTIONS, ASSETS, EXIT_DRAWDOWN, MAX_WEIGHT, STRATEGY_ID, monthly_weight
+from allocation_strategy import (
+    ACTIONS, ASSETS, EXIT_DRAWDOWN, MAX_WEIGHT, RESUME_DRAWDOWN, STRATEGY_ID, monthly_weight,
+)
 from market_calendar import latest_closed_session, next_open_beijing, session_calendar
 
 SUBJECT_PREFIX = "[QuantLab 月投]"
@@ -89,10 +91,9 @@ def order_lines(summary):
         lines += ["2. 若本策略仍有 TQQQ，先全部卖出。",
                   "3. 保留原有 BIL，用新增资金和卖出后的可用余额买入 BIL。"]
     else:
-        lines += [f"2. 只看本策略。总额 = TQQQ 市值 + BIL 市值 + 可用现金（已含本月入金，只计一次）。",
-                  f"3. TQQQ 应持总额的 {w}%，BIL 应持 {100-w}%。各自用目标金额减现有市值，正数买入，负数卖出。先卖后买。",
-                  f"若从空仓开始，每 1,000 美元买 TQQQ {w*10} 美元、BIL {(100-w)*10} 美元。已有持仓请按总额算。"]
-    return lines + ["按券商实际可用资金执行，预留费用。不支持碎股时向下取整，余款保留，不借款。"]
+        lines += [f"2. 全仓调整为 TQQQ {w}%、BIL {100-w}%。输入本策略实际持有股数和可用现金（已含入金）。",
+                  "3. 按券商报价复算股数。成交后核对可用现金。"]
+    return lines + ["碎股资格和小数位以券商为准，请预留费用。"]
 
 
 def build_message(report_dir, sender, recipients, *, build_result, deploy_result, workflow_url="", require_summary=False,
@@ -119,10 +120,11 @@ def build_message(report_dir, sender, recipients, *, build_result, deploy_result
         lines = [f"北京时间 {opening:%Y-%m-%d %H:%M} 开盘 · {action}", f"全仓目标  {allocation}", "",
                  *order_lines(summary), ""]
         if deploy_result == "success":
-            lines.append(f"按实际市值计算买卖金额  {DASHBOARD}#orders-{signal_date}")
+            lines.append(f"查看买卖股数  {DASHBOARD}#orders-{signal_date}")
+        lines.append("计算器预填的是未复权收盘价。下单前请核对或补填券商报价，先卖后买。")
         lines.append(f"美东 {signal_date} 收盘，QQQ 距近 252 日最高收盘 {summary['qqq_drawdown']:.2%}。")
         if summary["risk_locked"]:
-            lines.append("防守中。仅在月末跌幅收窄至不足 10% 时解除，次月首个交易日再配置。")
+            lines.append(f"防守中。仅在月末跌幅收窄至不足 {RESUME_DRAWDOWN:.0%} 时解除，次月首个交易日再配置。")
         else:
             lines.append(f"月末采样的 TQQQ 年化波动率为 {summary['active_volatility']:.1%}。QQQ 回撤达到 15% 时触发退出。")
         lines.append("未连接券商。仅核对本次开盘，已执行请勿重复。")

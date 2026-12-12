@@ -33,7 +33,7 @@ class DailyEmailTests(unittest.TestCase):
             msg = send_email(self.root, dry_run=True)
         self.assertIn("月初定投", msg["Subject"])
         body = msg.get_content()
-        for key in ("2026-12-01 22:30", "TQQQ 60%", "BIL 40%", "已含", "600", "400", "未到账", "先卖", "2026-11-30"):
+        for key in ("2026-12-01 22:30", "TQQQ 90%", "BIL 10%", "已含", "股数", "报价", "未到账", "先卖", "2026-11-30"):
             self.assertIn(key, body)
         self.assertNotIn("模拟资产", body)
         self.assertIn("#orders-2026-11-30", body)
@@ -44,6 +44,7 @@ class DailyEmailTests(unittest.TestCase):
         self.assertIn("月初定投", msg["Subject"])
         self.assertIn("2027-01-04 22:30", msg.get_content())
         self.assertIn("买入 BIL", msg.get_content())
+        self.assertIn("12%", msg.get_content())
         self.assertIn("BIL 100%", msg["Subject"])
 
     def test_exit_orders_sell_and_wait_without_monthly_deposit(self):
@@ -70,12 +71,12 @@ class DailyEmailTests(unittest.TestCase):
         msg = build_message(self.root, "from@example.com", ["to@example.com"],
                             build_result="failure", deploy_result="skipped")
         self.assertIn("不可用", msg["Subject"])
-        self.assertNotIn("60%", msg.get_content())
+        self.assertNotIn("90%", msg.get_content())
         with patch("send_report_email.latest_closed_session", return_value=pd.Timestamp("2026-12-01")):
             self.assertIn("不可用", self.preview(require_current_session=True)["Subject"])
 
     def test_invalid_summary_cannot_issue_orders(self):
-        for updates in ({"strategy_id": "qqq-tqqq-5050-bil"}, {"target_weights": {"TQQQ": .6, "BIL": .5}},
+        for updates in ({"strategy_id": "tqqq-bil-monthly-v1"}, {"strategy_id": "qqq-tqqq-5050-bil"}, {"target_weights": {"TQQQ": .6, "BIL": .5}},
                         {"event": "hold"}, {"risk_locked": True}, {"next_open_beijing": "2026-12-02"},
                         {"target_weights": {"TQQQ": 1., "BIL": 0.}}):
             with self.subTest(updates=updates):

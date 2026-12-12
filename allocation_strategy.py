@@ -12,10 +12,10 @@ from risk_analysis import xirr
 from strategy import market_regimes, moving_average
 
 
-STRATEGY_ID = "tqqq-bil-monthly-v1"
+STRATEGY_ID = "tqqq-bil-monthly-v2"
 PEAK_WINDOW = 252
 EXIT_DRAWDOWN = .15
-RESUME_DRAWDOWN = .10
+RESUME_DRAWDOWN = .12
 MAX_WEIGHT = .90
 ACTIONS = {"monthly": "月初定投并再平衡", "exit": "风险退出", "hold": "无需操作"}
 BACKTEST_START = "2010-03-11"
@@ -24,7 +24,8 @@ SMA_WINDOW = 200
 BULL_LINE = 1.04
 TREND_SHARE = 0.50
 VOL_WINDOW = 20
-VOL_TARGET = 0.30
+VOL_TARGET = 0.45
+LEGACY_VOL_TARGET = 0.30
 SELL_FEE = 0.0000206
 SYMBOLS = ("QQQ", "TQQQ", "BIL")
 ASSETS = SYMBOLS[1:]
@@ -77,7 +78,7 @@ def prepare_legacy_allocation(frames):
     # The first close in each month fixes that month's volatility sleeve. At
     # the first open, the preceding month's signal remains in effect.
     observed = volatility.reindex(data.index).to_numpy()
-    sized = np.divide(VOL_TARGET, observed, out=np.zeros(len(data)), where=observed > 0).clip(max=1)
+    sized = np.divide(LEGACY_VOL_TARGET, observed, out=np.zeros(len(data)), where=observed > 0).clip(max=1)
     data["volatility_tqqq_ratio"] = pd.Series(sized, index=data.index).where(first_close).ffill()
     sample_index = np.maximum.accumulate(np.where(first_close, np.arange(len(data)), 0))
     data["active_volatility"] = observed[sample_index]
@@ -121,7 +122,7 @@ def prepare_allocation(frames):
     data["volatility_sample_date"] = data.index.to_series().where(month_end).ffill()
     sized = monthly_weight(sample.where(sample > 0))
     data["monthly_tqqq"] = sized.fillna(0.)
-    # Compare prices directly so exact 15% and 10% boundaries are unambiguous.
+    # Compare prices directly so exact 15% and 12% boundaries are unambiguous.
     stop = data.qqq_close <= data.qqq_peak * (1 - EXIT_DRAWDOWN)
     resume = month_end & (data.qqq_close > data.qqq_peak * (1 - RESUME_DRAWDOWN))
     switches = pd.Series(np.select([stop, resume], [1., 0.], default=np.nan), index=data.index)

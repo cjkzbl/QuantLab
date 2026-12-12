@@ -1,3 +1,4 @@
+import get_data
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,14 @@ from market_calendar import latest_closed_session, next_open_beijing
 
 
 class MarketDataValidationTests(unittest.TestCase):
+    def test_unadjusted_quotes_reject_missing_stale_or_intraday(self):
+        bars = pd.DataFrame({"trade_date": ["2026-12-01", "2026-12-02"], "close": [45.92, 48.]})
+        with patch("get_data._get_daily_data", side_effect=[bars, bars.iloc[1:]]) as get:
+            self.assertEqual(get_data.reference_closes("2026-12-01"), {"TQQQ": 45.92})
+            self.assertEqual(get.call_args_list[0].kwargs["adjust"], "none")
+        with patch("get_data._get_daily_data", side_effect=[TimeoutError(), bars.assign(close=float("inf"))]):
+            self.assertEqual(get_data.reference_closes("2026-12-01"), {})
+
     def test_intraday_row_never_becomes_a_close_signal(self):
         days = pd.to_datetime(["2026-12-01", "2026-12-02"])
         data = pd.DataFrame({"trade_date": days, "open": [100.0, 98.0], "close": [99.0, 98.5]})
